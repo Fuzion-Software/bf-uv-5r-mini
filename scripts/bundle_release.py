@@ -2,13 +2,15 @@
 """Download upstream UV-5R Mini firmware + open-ht-tool releases and package dual per-platform releases.
 
 By default, every release produces TWO GitHub releases for a given semver `<tag>`:
-  1. `<tag>` (marked Latest): per-platform zips containing the full `.ufw` image,
-     10 OVL2 `.app`s, `logo/boot.png`, `open-ht-tool` CLI + GUI, and `QUICKSTART.txt`
-     (plus `dist/SHA256SUMS`).
-  2. `<tag>-patches` (`--latest=false`): copyright-clean per-platform patch zips
-     containing `*-patch.zip`, `*.htp` (+ optional incremental `from-*.htp` / `.patch.json`),
-     10 OVL2 `.app`s, `logo/boot.png`, `open-ht-tool` CLI + GUI, and patch `QUICKSTART.txt`
-     (zero `.ufw`; plus `dist/patches/SHA256SUMS`).
+  1. `<tag>` (marked Latest): per-platform zips containing the single, fully packaged
+     firmware release zip (`uv5r-mini-nrfb-v0.05-open-ht-<fw_tag>.zip`, which bundles
+     `.ufw` + 10 OVL2 `.app`s + `logo/boot.png` + `release.json`), `open-ht-tool` CLI + GUI,
+     and `QUICKSTART.txt` (plus `dist/SHA256SUMS`).
+  2. `<tag>-patches` (`--latest=false`): copyright-clean per-platform patch zips containing
+     the single, fully packaged patch zip (`uv5r-mini-nrfb-v0.05-open-ht-<fw_tag>-patch.zip`,
+     which bundles `.htp` + optional incremental `.htp`s + 10 OVL2 `.app`s + `logo/boot.png`
+     + `release.json` — zero `.ufw`), `open-ht-tool` CLI + GUI, and patch `QUICKSTART.txt`
+     (plus `dist/patches/SHA256SUMS`).
 
 Pass `--patches-only` to publish only `<tag>-patches` or `--full-only` to publish only `<tag>`.
 """
@@ -68,9 +70,10 @@ class UpstreamRelease:
 @dataclass(frozen=True)
 class FirmwarePayload:
     entries: list[tuple[Path, str]]
+    bundle_zip_name: str
     primary_ufw: str | None
     primary_htp: str | None
-    patch_zip_arcname: str | None
+    app_count: int
 
     @property
     def is_patch_only(self) -> bool:
@@ -284,11 +287,6 @@ def find_fw_bundle_name(asset_names: list[str], patches_only: bool = False) -> s
     )
 
 
-def find_patch_json_assets(asset_names: list[str]) -> list[str]:
-    """Return upstream `.patch.json` assets for inclusion in the `-patches` release."""
-    return sorted(n for n in asset_names if n.endswith(".patch.json"))
-
-
 def resolve_upstream_patch_release(
     fw_repo: str,
     fw_rel: UpstreamRelease | None,
@@ -308,7 +306,6 @@ def resolve_upstream_patch_release(
     if base_rel is None:
         base_rel = fetch_release_metadata(fw_repo, requested_fw_tag)
 
-    # Legacy single combined upstream release fallback
     if any(n.startswith("uv5r-mini-") and n.endswith("-patch.zip") for n in base_rel.asset_names):
         return base_rel
 
@@ -318,104 +315,75 @@ def resolve_upstream_patch_release(
     return fetch_release_metadata(fw_repo, sibling_tag)
 
 
-def extract_and_validate_fw_zip(
+def validate_fw_zip(
     fw_zip: Path,
-    out_dir: Path,
+    scratch_dir: Path,
     *,
     patches_only: bool = False,
-    include_source_patch_zip: bool = False,
-    extra_patch_files: list[Path] | None = None,
 ) -> FirmwarePayload:
-    """Extract a UV-5R Mini firmware zip safely and return validated archive entries."""
+    """Validate a fully packaged UV-5R Mini firmware (or patch) `.zip` and package it as a single file.
+
+    Extracts into `scratch_dir` only for thorough validation (path safety, `release.json`,
+    `logo/boot.png`, `apps/apps.toml`, every manifest `.app`, `.ufw`/`.htp`, and copyright guard),
+    then returns the single validated `.zip` itself so end users just select one `.zip` in
+    `open-ht-tool` and run everything.
+    """
     with zipfile.ZipFile(fw_zip, "r") as zf:
         for info in zf.infolist():
             rel = Path(info.filename)
             if rel.is_absolute() or ".." in rel.parts:
                 raise ValueError(f"Unsafe path in firmware archive {fw_zip}: {info.filename!r}")
-        zf.extractall(out_dir)
+        zf.extractall(scratch_dir)
 
-    boot_logo = out_dir / "logo" / "boot.png"
-    apps_toml = out_dir / "apps" / "apps.toml"
-    for required in (boot_logo, apps_toml):
+    release_json = scratch_dir / "release.json"
+    boot_logo = scratch_dir / "logo" / "boot.png"
+    apps_toml = scratch_dir / "apps" / "apps.toml"
+    for required in (release_json, boot_logo, apps_toml):
         if not required.is_file():
             raise FileNotFoundError(
-                f"Firmware bundle {fw_zip} missing required file: {required.relative_to(out_dir)}"
+                f"Firmware bundle {fw_zip} missing required file: {required.relative_to(scratch_dir)}"
             )
 
-    root_ufws = sorted(p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ufw")
-    root_htps = sorted(p for p in out_dir.iterdir() if p.is_file() and p.suffix.lower() == ".htp")
-
-    if patches_only and root_ufws:
-        raise ValueError(
-            f"Copyright guard: {fw_zip.name} contains full .ufw ({root_ufws[0].name}) "
-            f"but --patches-only was requested"
-        )
-    if not patches_only and not root_ufws:
-        raise FileNotFoundError(
-            f"Full firmware bundle {fw_zip} is missing a .ufw firmware image"
-        )
-    if patches_only and not root_htps:
-        raise FileNotFoundError(
-            f"Patch firmware bundle {fw_zip} is missing a .htp patch file"
-        )
-
-    entries: list[tuple[Path, str]] = []
-    seen_arcs: set[str] = set()
-
-    def add_entry(src: Path, arcname: str) -> None:
-        if arcname not in seen_arcs:
-            seen_arcs.add(arcname)
-            entries.append((src, arcname))
-
-    primary_ufw: str | None = None
-    primary_htp: str | None = None
-    patch_zip_arcname: str | None = None
-
-    if not patches_only:
-        for ufw in root_ufws:
-            if primary_ufw is None:
-                primary_ufw = ufw.name
-            add_entry(ufw, ufw.name)
-    else:
-        if include_source_patch_zip and fw_zip.is_file():
-            patch_zip_arcname = fw_zip.name
-            add_entry(fw_zip, fw_zip.name)
-        for htp in root_htps:
-            if primary_htp is None:
-                primary_htp = htp.name
-            add_entry(htp, htp.name)
-        extracted_patches = out_dir / "patches"
-        if extracted_patches.is_dir():
-            for p in sorted(extracted_patches.rglob("*")):
-                if p.is_file():
-                    if p.suffix.lower() == ".ufw":
-                        raise ValueError(f"Copyright guard: {fw_zip.name} contains nested .ufw")
-                    rel = p.relative_to(out_dir).as_posix()
-                    add_entry(p, rel)
-        for extra in sorted(extra_patch_files or [], key=lambda p: p.name):
-            if not extra.is_file() or extra.suffix.lower() == ".ufw":
-                continue
-            add_entry(extra, extra.name)
-
-    release_json = out_dir / "release.json"
-    if release_json.is_file():
-        add_entry(release_json, "release.json")
-
-    add_entry(boot_logo, "logo/boot.png")
-    add_entry(apps_toml, "apps/apps.toml")
-    for app_name in parse_manifest_apps(apps_toml):
-        app_path = out_dir / "apps" / app_name
+    app_names = parse_manifest_apps(apps_toml)
+    for app_name in app_names:
+        app_path = scratch_dir / "apps" / app_name
         if not app_path.is_file():
             raise FileNotFoundError(
                 f"Firmware bundle {fw_zip} missing manifest app apps/{app_name}"
             )
-        add_entry(app_path, f"apps/{app_name}")
 
+    all_ufws = sorted(p for p in scratch_dir.rglob("*") if p.is_file() and p.suffix.lower() == ".ufw")
+    root_ufws = sorted(p for p in scratch_dir.iterdir() if p.is_file() and p.suffix.lower() == ".ufw")
+    root_htps = sorted(p for p in scratch_dir.iterdir() if p.is_file() and p.suffix.lower() == ".htp")
+
+    if patches_only:
+        if all_ufws:
+            raise ValueError(
+                f"Copyright guard: {fw_zip.name} contains .ufw ({all_ufws[0].name}) "
+                f"but --patches-only was requested"
+            )
+        if not root_htps:
+            raise FileNotFoundError(
+                f"Patch firmware bundle {fw_zip} is missing a .htp patch file"
+            )
+        return FirmwarePayload(
+            entries=[(fw_zip, fw_zip.name)],
+            bundle_zip_name=fw_zip.name,
+            primary_ufw=None,
+            primary_htp=root_htps[0].name,
+            app_count=len(app_names),
+        )
+
+    if not root_ufws:
+        raise FileNotFoundError(
+            f"Full firmware bundle {fw_zip} is missing a .ufw firmware image"
+        )
     return FirmwarePayload(
-        entries=entries,
-        primary_ufw=primary_ufw,
-        primary_htp=primary_htp,
-        patch_zip_arcname=patch_zip_arcname,
+        entries=[(fw_zip, fw_zip.name)],
+        bundle_zip_name=fw_zip.name,
+        primary_ufw=root_ufws[0].name,
+        primary_htp=None,
+        app_count=len(app_names),
     )
 
 
@@ -444,49 +412,54 @@ def make_quickstart_text(
     else:
         os_note = ""
 
+    zip_file = fw_payload.bundle_zip_name
+    app_count = fw_payload.app_count
+
     if fw_payload.is_patch_only:
-        patch_target = fw_payload.patch_zip_arcname or fw_payload.primary_htp or "uv5r-mini-patch.zip"
         pkg_title = f"Baofeng UV-5R Mini Patch Install Package {release_tag} ({target.label})"
-        folder_desc = f"{patch_target}, apps/, and logo/boot.png"
         gui_action = (
-            f"7. Select Baofeng UV-5R Mini as the radio model and click Patch, then choose {patch_target}.\n"
-            f"   Follow the prompt to read your stock flash, re-enter UPDATE... mode, and flash the patched firmware\n"
-            f"   (selecting {patch_target} also auto-installs all 10 overlay apps and the boot logo).\n"
-            f"8. Individual steps (optional): After rebooting normally, you can also run 2. Install All Apps or\n"
-            f"   3. Update Boot Logo at any time (apps/ and logo/boot.png are auto-detected next to the tool).\n"
+            f"7. Select Baofeng UV-5R Mini as the radio model, click Patch, and select {zip_file}.\n"
+            f"   Follow the prompt to read your stock flash, re-enter UPDATE... mode, and flash —\n"
+            f"   {zip_file} automatically flashes the patched firmware, installs all {app_count} overlay apps, and updates the boot logo.\n"
+            f"8. Individual steps (optional): After rebooting normally, you can also select {zip_file}\n"
+            f"   in 2. Install All Apps or 3. Update Boot Logo to re-install apps or logo separately.\n"
         )
         cli_flash_block = (
-            f"1. Put the radio into UPDATE... mode (hold PTT-A + = while turning Power ON), then patch-flash:\n"
-            f"   {prefix}{cli_name} patch-flash {patch_target}\n\n"
-            f"2. Turn the radio ON normally to the standby screen to re-install all 10 apps + boot logo if needed:\n"
-            f"   {prefix}{cli_name} install-all --radio uv-5r-mini --apps-dir apps\n"
+            f"1. Put the radio into UPDATE... mode (hold PTT-A + = while turning Power ON), then run:\n"
+            f"   {prefix}{cli_name} patch-flash {zip_file}\n"
+            f"   (Flashes the patched firmware and auto-installs all {app_count} overlay apps + boot logo.)\n\n"
+            f"2. Optional — re-install apps + boot logo only in normal standby mode:\n"
+            f"   {prefix}{cli_name} install-all {zip_file}\n"
         )
     else:
-        fw_file = fw_payload.primary_ufw or "uv5r-mini-nrfb-v0.05-open-ht.ufw"
         pkg_title = f"Baofeng UV-5R Mini Complete Install Package {release_tag} ({target.label})"
-        folder_desc = f"{fw_file}, apps/, and logo/boot.png"
         gui_action = (
-            f"7. Click Full Install to flash the firmware ({fw_file}), install all 10 overlay apps, and update the boot logo.\n"
-            f"8. Each step can also be done individually (1. Flash Firmware, 2. Install All Apps, 3. Update Boot Logo).\n"
+            f"7. Click Full Install (or 1. Flash Firmware) and select {zip_file}.\n"
+            f"   {zip_file} is fully packaged: selecting it flashes the firmware, waits for reboot,\n"
+            f"   installs all {app_count} overlay apps (including CW & FM Radio), and updates the boot logo automatically.\n"
+            f"8. Individual steps (optional): You can also select {zip_file} in 2. Install All Apps\n"
+            f"   or 3. Update Boot Logo at any time in normal standby mode.\n"
         )
         cli_flash_block = (
             f"1. Plug the radio in and put it into UPDATE... mode (hold PTT-A + = while turning Power ON), then run:\n"
-            f"   {prefix}{cli_name} flash {fw_file}\n\n"
-            f"2. Turn the radio ON normally to the standby screen, then install all 10 overlay apps + boot logo:\n"
-            f"   {prefix}{cli_name} install-all --radio uv-5r-mini --apps-dir apps\n"
+            f"   {prefix}{cli_name} flash {zip_file}\n"
+            f"   (Flashes the firmware and auto-installs all {app_count} overlay apps + boot logo.)\n\n"
+            f"2. Optional — re-install apps + boot logo only in normal standby mode:\n"
+            f"   {prefix}{cli_name} install-all {zip_file}\n"
         )
 
     gui_section = (
         f"Flashing Instructions (GUI — Recommended):\n"
-        f"1. Download and extract the release (already done if you are reading this file).\n"
-        f"2. Navigate to this extracted release folder (containing {folder_desc}).\n"
-        f"3. Plug the radio into your computer using the K1 USB programming cable.\n"
-        f"4. Put the radio in UPDATE... mode: hold PTT-A (top PTT) + = while turning the radio ON.\n"
+        f"1. Download and extract this release (already done if you are reading this file).\n"
+        f"   Do NOT unzip {zip_file} — select it directly in open-ht-tool.\n"
+        f"2. Plug the radio into your computer using the K1 USB programming cable.\n"
+        f"3. Put the radio in UPDATE... mode: hold PTT-A (top PTT) + = while turning the radio ON.\n"
         f"   The screen will display UPDATE...\n"
-        f"5. Open the GUI app: {gui_name}\n"
-        f"6. Select Baofeng UV-5R Mini and verify/select your USB port (click Detect Radio if needed).\n"
+        f"4. Open the GUI app: {gui_name}\n"
+        f"5. Select Baofeng UV-5R Mini and verify/select your USB port (click Detect Radio if needed).\n"
         f"   If the radio cannot be detected, check the K1 cable seating (push firmly!), USB port/driver,\n"
         f"   and confirm the radio shows UPDATE... on screen.\n"
+        f"6. Keep {zip_file} in this folder (no extraction needed).\n"
         f"{gui_action}"
         f"9. Use Manage Channels to program channels in the radio. It is designed to work with this firmware,\n"
         f"   so there is no need to use separate software such as CHIRP at the moment.\n\n"
@@ -689,26 +662,28 @@ def make_release_notes(
     is_patches = bool(fw_payload and fw_payload.is_patch_only) or tag.endswith("-patches")
 
     if is_patches:
-        patch_ref = (
-            (fw_payload.patch_zip_arcname or fw_payload.primary_htp)
+        zip_ref = (
+            fw_payload.bundle_zip_name
             if fw_payload
             else "uv5r-mini-nrfb-v0.05-open-ht-<version>-patch.zip"
         )
-        header = f"Combined Baofeng UV-5R Mini (NRFB V0.05) **patch** release `{tag}` (copyright-clean delta patches; contains no Baofeng stock `.ufw`)."
-        fw_desc = f"`{patch_ref}`, `*.htp`, `apps/`, `logo/boot.png`"
-        step7 = f"7. **Click Patch** and select `{patch_ref}` to read your radio's current flash, apply the delta patch in RAM, re-enter `UPDATE...` mode, and flash (+ auto-install all 10 overlay apps and boot logo)."
-        cli_line = f"- `UPDATE...` mode (`PTT-A + =` + Power ON): `./open-ht-tool patch-flash {patch_ref}` (`open-ht-tool.exe` on Windows)"
+        header = f"Combined Baofeng UV-5R Mini (NRFB V0.05) **patch** release `{tag}` (copyright-clean delta patch package; contains no Baofeng stock `.ufw`)."
+        fw_desc = f"`{zip_ref}` (self-contained `.htp` + 10 apps + boot logo)"
+        step7 = f"7. **Click Patch** and select `{zip_ref}` (do **not** unzip it) — it reads your radio's current flash, applies the delta patch in RAM, prompts to re-enter `UPDATE...` mode, flashes, and auto-installs all 10 overlay apps + boot logo."
+        cli_line = f"- `UPDATE...` mode (`PTT-A + =` + Power ON): `./open-ht-tool patch-flash {zip_ref}` (`open-ht-tool.exe` on Windows)"
+        cli_apps_line = f"- Normal standby mode (optional apps + logo re-install): `./open-ht-tool install-all {zip_ref}`"
         tag_env_note = f"\n       *(For this patches release, set `BF_UV5RMINI_TAG={tag}` before running the installer script.)*"
     else:
-        fw_ref = (
-            fw_payload.primary_ufw
-            if fw_payload and fw_payload.primary_ufw
-            else "uv5r-mini-nrfb-v0.05-open-ht-<version>.ufw"
+        zip_ref = (
+            fw_payload.bundle_zip_name
+            if fw_payload
+            else "uv5r-mini-nrfb-v0.05-open-ht-<version>.zip"
         )
         header = f"Combined Baofeng UV-5R Mini (NRFB V0.05) release `{tag}`."
-        fw_desc = f"`{fw_ref}`, `apps/`, `logo/boot.png`"
-        step7 = "7. **Click Full Install** to flash the firmware, install all 10 overlay apps (including CW and FM Radio), and update the boot logo."
-        cli_line = f"- `UPDATE...` mode (`PTT-A + =` + Power ON): `./open-ht-tool flash {fw_ref}` (`open-ht-tool.exe` on Windows)"
+        fw_desc = f"`{zip_ref}` (self-contained `.ufw` + 10 apps + boot logo)"
+        step7 = f"7. **Click Full Install** (or **1. Flash Firmware**) and select `{zip_ref}` (do **not** unzip it) — it flashes the firmware, installs all 10 overlay apps (including CW & FM Radio), and updates the boot logo automatically."
+        cli_line = f"- `UPDATE...` mode (`PTT-A + =` + Power ON): `./open-ht-tool flash {zip_ref}` (`open-ht-tool.exe` on Windows)"
+        cli_apps_line = f"- Normal standby mode (optional apps + logo re-install): `./open-ht-tool install-all {zip_ref}`"
         tag_env_note = ""
 
     lines = [
@@ -741,18 +716,18 @@ def make_release_notes(
         "       ```",
         f"       *(Or in PowerShell: `Invoke-WebRequest -Uri {raw_base}/install.bat -OutFile install.bat; .\\install.bat`)*",
         "   - **Direct zip download:** Download and extract the zip for your computer from **Downloads** below (`mac-m1-bf-uv-5r-mini-...` for Apple Silicon Macs, `mac-intel-bf-uv-5r-mini-...` for Intel Macs, `windows-bf-uv-5r-mini-...` for Windows). On macOS, if downloaded via a browser, clear quarantine first: `xattr -cr /path/to/extracted-folder`.",
-        "2. **Navigate to the folder** where the release was installed or extracted.",
+        f"2. **Navigate to the folder** containing `{zip_ref}` and the flashing tools (leave `{zip_ref}` zipped!).",
         "3. **Plug the radio in** using your K1 USB programming cable.",
         "4. **Put the radio in UPDATE mode:** hold **PTT-A (top PTT) + `=`** while turning the radio **ON** (screen shows `UPDATE...`).",
         "5. **Open the GUI app** (`GUI_open-ht-tool.app` on macOS, `GUI_open-ht-tool.exe` on Windows, `GUI_open-ht-tool` on Linux).",
         "6. **Verify or select the radio/USB port:** Select **Baofeng UV-5R Mini** and verify the USB port (click **Detect Radio** if needed). If it still cannot be detected, check the K1 cable connection, USB driver, and confirm `UPDATE...` is on screen.",
         step7,
-        "8. **Individual steps (optional):** Each step can also be done individually (**1. Flash Firmware**, **2. Install All Apps**, or **3. Update Boot Logo**).",
+        f"8. **Individual steps (optional):** You can also select `{zip_ref}` directly in **2. Install All Apps** or **3. Update Boot Logo**.",
         "9. **Manage Channels:** Use **Manage Channels** to program channels in the radio. It is designed to work with this firmware so that there is no need to use separate software such as CHIRP at the moment.",
         "",
         "#### Alternative — Command Line (CLI)",
         cli_line,
-        "- Normal standby mode: `./open-ht-tool install-all --radio uv-5r-mini --apps-dir apps`",
+        cli_apps_line,
         "",
         "### Downloads",
     ]
@@ -764,23 +739,15 @@ def make_release_notes(
     return "\n".join(lines) + "\n"
 
 
-def discover_local_patch_artifacts(fw_zip: Path) -> tuple[Path | None, list[Path]]:
-    """Locate the matching local `*-patch.zip` and optional `.patch.json` for a local firmware zip."""
+def discover_local_patch_zip(fw_zip: Path) -> Path | None:
+    """Locate the matching local `*-patch.zip` for a local firmware zip."""
     if fw_zip.name.endswith("-patch.zip"):
-        stem = fw_zip.name[: -len("-patch.zip")]
-        json_cand = fw_zip.parent / "json" / f"{stem}.patch.json"
-        return fw_zip, ([json_cand] if json_cand.is_file() else [])
-
+        return fw_zip
     patches_dir = fw_zip.parent / "patches"
     if not patches_dir.is_dir():
-        return None, []
-
-    stem = fw_zip.stem
-    patch_zip = patches_dir / f"{stem}-patch.zip"
-    if not patch_zip.is_file():
-        return None, []
-    json_cand = patches_dir / "json" / f"{stem}.patch.json"
-    return patch_zip, ([json_cand] if json_cand.is_file() else [])
+        return None
+    patch_zip = patches_dir / f"{fw_zip.stem}-patch.zip"
+    return patch_zip if patch_zip.is_file() else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -890,7 +857,6 @@ def main(argv: list[str] | None = None) -> int:
         full_bundle_name: str | None = None
         patch_bundle_name: str | None = None
         local_patch_zip: Path | None = None
-        local_extra_patches: list[Path] = []
 
         if args.local_fw_zip is not None or args.local_patch_zip is not None:
             fw_tag = args.fw_tag if args.fw_tag != "latest" else "local"
@@ -902,11 +868,8 @@ def main(argv: list[str] | None = None) -> int:
             if publish_patches:
                 if args.local_patch_zip is not None:
                     local_patch_zip = args.local_patch_zip.resolve()
-                    _, local_extra_patches = discover_local_patch_artifacts(local_patch_zip)
                 elif args.local_fw_zip is not None:
-                    local_patch_zip, local_extra_patches = discover_local_patch_artifacts(
-                        args.local_fw_zip.resolve()
-                    )
+                    local_patch_zip = discover_local_patch_zip(args.local_fw_zip.resolve())
                 if local_patch_zip is None:
                     raise FileNotFoundError(
                         "Could not locate local *-patch.zip; pass --local-patch-zip or build dist/patches/*-patch.zip"
@@ -966,14 +929,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[dry-run] Tool:     {args.tool_repo} @ {tool_tag}")
             if publish_full:
                 latest_label = " [Latest]" if not args.bundle_only and not args.draft else ""
-                print(f"[dry-run] Would {action} {tag}{latest_label} (full .ufw bundles)")
+                print(f"[dry-run] Would {action} {tag}{latest_label} (full packaged firmware .zip)")
                 print(f"[dry-run]   Firmware: {args.fw_repo} @ {fw_tag} ({full_bundle_name})")
                 for target in PLATFORMS:
                     print(f"[dry-run]   Bundle:   dist/{target.zip_name(tag)} ({target.label})")
                 print("[dry-run]   Checksum: dist/SHA256SUMS")
             if publish_patches:
                 latest_label = " [--latest=false]" if not args.bundle_only and not args.draft else ""
-                print(f"[dry-run] Would {action} {patch_tag}{latest_label} (patch bundles)")
+                print(f"[dry-run] Would {action} {patch_tag}{latest_label} (packaged patch .zip)")
                 print(f"[dry-run]   Firmware: {args.fw_repo} @ {fw_patch_tag} ({patch_bundle_name})")
                 for target in PLATFORMS:
                     print(f"[dry-run]   Bundle:   dist/patches/{target.zip_name(patch_tag)} ({target.label})")
@@ -1008,9 +971,9 @@ def main(argv: list[str] | None = None) -> int:
 
             if publish_full:
                 fw_stage = tmp_dir / "fw_full"
-                fw_extract = tmp_dir / "fw_full_extract"
+                fw_scratch = tmp_dir / "fw_full_validate"
                 fw_stage.mkdir()
-                fw_extract.mkdir()
+                fw_scratch.mkdir()
                 if args.local_fw_zip is not None:
                     fw_zip_path = args.local_fw_zip.resolve()
                     if not fw_zip_path.is_file():
@@ -1026,9 +989,9 @@ def main(argv: list[str] | None = None) -> int:
                         verify_sha256sums(fw_sums, fw_stage)
                     fw_zip_path = fw_stage / full_bundle_name
 
-                full_payload = extract_and_validate_fw_zip(
+                full_payload = validate_fw_zip(
                     fw_zip_path,
-                    fw_extract,
+                    fw_scratch,
                     patches_only=False,
                 )
 
@@ -1053,19 +1016,16 @@ def main(argv: list[str] | None = None) -> int:
 
             if publish_patches:
                 p_stage = tmp_dir / "fw_patches"
-                p_extract = tmp_dir / "fw_patches_extract"
+                p_scratch = tmp_dir / "fw_patches_validate"
                 p_stage.mkdir()
-                p_extract.mkdir()
-                extra_patch_files: list[Path] = []
+                p_scratch.mkdir()
                 if local_patch_zip is not None:
                     if not local_patch_zip.is_file():
                         raise FileNotFoundError(f"Local patch zip not found: {local_patch_zip}")
                     patch_zip_path = local_patch_zip
-                    extra_patch_files = local_extra_patches
                 else:
                     assert fw_patch_rel is not None and patch_bundle_name is not None
-                    json_names = find_patch_json_assets(fw_patch_rel.asset_names)
-                    patterns = [patch_bundle_name, *json_names]
+                    patterns = [patch_bundle_name]
                     if "SHA256SUMS" in fw_patch_rel.asset_names:
                         patterns.append("SHA256SUMS")
                     download_release_patterns(args.fw_repo, fw_patch_tag, p_stage, patterns)
@@ -1073,16 +1033,11 @@ def main(argv: list[str] | None = None) -> int:
                     if p_sums.is_file():
                         verify_sha256sums(p_sums, p_stage)
                     patch_zip_path = p_stage / patch_bundle_name
-                    extra_patch_files = [
-                        p_stage / name for name in json_names if (p_stage / name).is_file()
-                    ]
 
-                patch_payload = extract_and_validate_fw_zip(
+                patch_payload = validate_fw_zip(
                     patch_zip_path,
-                    p_extract,
+                    p_scratch,
                     patches_only=True,
-                    include_source_patch_zip=True,
-                    extra_patch_files=extra_patch_files,
                 )
 
                 patches_dist = ROOT / "dist" / "patches"

@@ -196,24 +196,28 @@ elif [ -f "${TARGET_DIR}/GUI_open-ht-tool" ]; then
     GUI_BIN="${TARGET_DIR}/GUI_open-ht-tool"
 fi
 
-UFW_FILE="$(find "$TARGET_DIR" -maxdepth 1 -type f -name '*.ufw' | head -n 1 || true)"
-HTP_FILE="$(find "$TARGET_DIR" -maxdepth 1 -type f -name '*.htp' | head -n 1 || true)"
+FW_ZIP="$(find "$TARGET_DIR" -maxdepth 1 -type f -name 'uv5r-mini-*.zip' ! -name '*-patch.zip' | head -n 1 || true)"
+PATCH_ZIP="$(find "$TARGET_DIR" -maxdepth 1 -type f -name 'uv5r-mini-*-patch.zip' | head -n 1 || true)"
 
 echo "Next steps:"
 if [ -n "$GUI_BIN" ]; then
     echo "  1. Plug the radio in and put it in UPDATE... mode (hold PTT-A + = while turning Power ON)."
     echo "  2. Open the GUI app: \"${GUI_BIN}\""
-    echo "  3. Select Baofeng UV-5R Mini, verify your USB port, and click Full Install (or Patch with patches/*-patch.zip)."
-elif [ -n "$UFW_FILE" ]; then
+    if [ -n "$FW_ZIP" ]; then
+        echo "  3. Select Baofeng UV-5R Mini, click Full Install (or 1. Flash Firmware), and pick \"$(basename "$FW_ZIP")\" (do not unzip it)."
+    elif [ -n "$PATCH_ZIP" ]; then
+        echo "  3. Select Baofeng UV-5R Mini, click Patch, and pick \"$(basename "$PATCH_ZIP")\" (do not unzip it)."
+    else
+        echo "  3. Select Baofeng UV-5R Mini, verify your USB port, and select the bundled firmware .zip."
+    fi
+elif [ -n "$FW_ZIP" ]; then
     echo "  1. UPDATE... mode (hold PTT-A + = while turning Power ON):"
-    echo "     \"${TARGET_DIR}/open-ht-tool\" flash \"${UFW_FILE}\""
-    echo "  2. Normal standby mode (install all 10 overlay apps + boot logo):"
-    echo "     \"${TARGET_DIR}/open-ht-tool\" install-all --radio uv-5r-mini --apps-dir \"${TARGET_DIR}/apps\""
-elif [ -n "$HTP_FILE" ]; then
+    echo "     \"${TARGET_DIR}/open-ht-tool\" flash \"${FW_ZIP}\""
+    echo "     (Flashes firmware and auto-installs all 10 overlay apps + boot logo.)"
+elif [ -n "$PATCH_ZIP" ]; then
     echo "  1. UPDATE... mode (hold PTT-A + = while turning Power ON):"
-    echo "     \"${TARGET_DIR}/open-ht-tool\" patch-flash \"${HTP_FILE}\""
-    echo "  2. Normal standby mode (install all 10 overlay apps + boot logo):"
-    echo "     \"${TARGET_DIR}/open-ht-tool\" install-all --radio uv-5r-mini --apps-dir \"${TARGET_DIR}/apps\""
+    echo "     \"${TARGET_DIR}/open-ht-tool\" patch-flash \"${PATCH_ZIP}\""
+    echo "     (Patches + flashes firmware and auto-installs all 10 overlay apps + boot logo.)"
 fi
 echo "  See \"${TARGET_DIR}/QUICKSTART.txt\" for full flashing instructions."
 

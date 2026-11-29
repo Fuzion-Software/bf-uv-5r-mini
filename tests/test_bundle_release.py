@@ -29,7 +29,6 @@ class BundleReleaseTests(unittest.TestCase):
             "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.zip",
             "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.ufw",
             "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.htp",
-            "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.patch.json",
             "SHA256SUMS",
         ]
         self.assertEqual(
@@ -40,13 +39,8 @@ class BundleReleaseTests(unittest.TestCase):
             br.find_fw_bundle_name(assets, patches_only=True),
             "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0-patch.zip",
         )
-        self.assertEqual(
-            br.find_patch_json_assets(assets),
-            ["uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.patch.json"],
-        )
 
     def test_resolve_upstream_patch_release_dual_and_legacy(self) -> None:
-        # Dual upstream: v0.0.1 has only full .zip; sibling v0.0.1-patches has -patch.zip
         full_rel = br.UpstreamRelease(
             repo=br.DEFAULT_FW_REPO,
             tag="v0.0.1",
@@ -62,7 +56,6 @@ class BundleReleaseTests(unittest.TestCase):
             self.assertEqual(got.tag, "v0.0.1-patches")
             mocked.assert_called_once_with(br.DEFAULT_FW_REPO, "v0.0.1-patches")
 
-        # Legacy combined upstream: v0.0.1 already contains -patch.zip -> no extra fetch needed
         combined_rel = br.UpstreamRelease(
             repo=br.DEFAULT_FW_REPO,
             tag="v0.0.1",
@@ -76,25 +69,20 @@ class BundleReleaseTests(unittest.TestCase):
             self.assertEqual(got2.tag, "v0.0.1")
             mocked.assert_not_called()
 
-    def test_discover_local_patch_artifacts_filters_by_version(self) -> None:
+    def test_discover_local_patch_zip_filters_by_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             dist = Path(tmp)
             patches = dist / "patches"
-            json_dir = patches / "json"
-            json_dir.mkdir(parents=True)
+            patches.mkdir()
             fw_zip = dist / "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.zip"
             fw_zip.write_bytes(b"ZIP")
 
             want_patch = patches / "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0-patch.zip"
-            want_json = json_dir / "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.patch.json"
             stale_patch = patches / "uv5r-mini-nrfb-v0.05-open-ht-v0.0.1-patch.zip"
-            stale_json = json_dir / "uv5r-mini-nrfb-v0.05-open-ht-v0.0.1.patch.json"
-            for p in (want_patch, want_json, stale_patch, stale_json):
-                p.write_bytes(b"DATA")
+            want_patch.write_bytes(b"DATA")
+            stale_patch.write_bytes(b"DATA")
 
-            got_patch, got_extras = br.discover_local_patch_artifacts(fw_zip)
-            self.assertEqual(got_patch, want_patch)
-            self.assertEqual(got_extras, [want_json])
+            self.assertEqual(br.discover_local_patch_zip(fw_zip), want_patch)
 
     def test_verify_sha256sums_detects_tampering(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,7 +99,7 @@ class BundleReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 br.verify_sha256sums(sums, d)
 
-    def test_build_full_and_patch_platform_bundles(self) -> None:
+    def test_build_full_and_patch_single_zip_platform_bundles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fw_name = "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.ufw"
@@ -134,9 +122,6 @@ class BundleReleaseTests(unittest.TestCase):
                 zf.writestr("apps/cw.app", b"CWAPP")
                 zf.writestr("apps/fm.app", b"FMAPP")
 
-            json_file = root / "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.patch.json"
-            json_file.write_text("{}", encoding="utf-8")
-
             tool_dir = root / "tools"
             tool_dir.mkdir()
             tool_files = [
@@ -154,11 +139,13 @@ class BundleReleaseTests(unittest.TestCase):
                 sum_lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
             (tool_dir / "SHA256SUMS").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
 
-            # 1. Full release bundles (v0.1.0)
-            full_payload = br.extract_and_validate_fw_zip(
-                fw_zip, root / "fw_full_extract", patches_only=False
+            # 1. Full release bundles (v0.1.0): ships single packaged firmware .zip (no loose files)
+            full_payload = br.validate_fw_zip(
+                fw_zip, root / "fw_full_validate", patches_only=False
             )
+            self.assertEqual(full_payload.bundle_zip_name, fw_zip.name)
             self.assertEqual(full_payload.primary_ufw, fw_name)
+            self.assertEqual(full_payload.app_count, 2)
             self.assertFalse(full_payload.is_patch_only)
 
             dist = root / "dist"
@@ -171,23 +158,22 @@ class BundleReleaseTests(unittest.TestCase):
                 tool_tag="v0.3.0",
             )
             self.assertEqual(len(full_assets), 6)  # 5 platform zips + SHA256SUMS
-            lin_full = full_manifest["linux-x64-bf-uv-5r-mini-v0.1.0.zip"]
-            self.assertIn(fw_name, lin_full)
-            self.assertIn("apps/fm.app", lin_full)
-            self.assertIn("open-ht-tool", lin_full)
-            self.assertIn("GUI_open-ht-tool", lin_full)
-            self.assertFalse(any(m.endswith(".htp") for m in lin_full))
+            self.assertEqual(
+                full_manifest["linux-x64-bf-uv-5r-mini-v0.1.0.zip"],
+                [fw_zip.name, "open-ht-tool", "GUI_open-ht-tool", "QUICKSTART.txt"],
+            )
+            self.assertEqual(
+                full_manifest["windows-bf-uv-5r-mini-v0.1.0.zip"],
+                [fw_zip.name, "open-ht-tool.exe", "GUI_open-ht-tool.exe", "QUICKSTART.txt"],
+            )
 
-            # 2. Patch release bundles (v0.1.0-patches)
-            patch_payload = br.extract_and_validate_fw_zip(
-                patch_zip,
-                root / "fw_patch_extract",
-                patches_only=True,
-                include_source_patch_zip=True,
-                extra_patch_files=[json_file],
+            # 2. Patch release bundles (v0.1.0-patches): ships single packaged -patch.zip (no loose files)
+            patch_payload = br.validate_fw_zip(
+                patch_zip, root / "fw_patch_validate", patches_only=True
             )
             self.assertTrue(patch_payload.is_patch_only)
-            self.assertEqual(patch_payload.patch_zip_arcname, patch_zip.name)
+            self.assertEqual(patch_payload.bundle_zip_name, patch_zip.name)
+            self.assertEqual(patch_payload.app_count, 2)
 
             patch_dist = dist / "patches"
             patch_assets, patch_manifest = br.build_platform_bundles(
@@ -199,13 +185,10 @@ class BundleReleaseTests(unittest.TestCase):
                 tool_tag="v0.3.0",
             )
             self.assertEqual(len(patch_assets), 6)
-            lin_patch = patch_manifest["linux-x64-bf-uv-5r-mini-v0.1.0-patches.zip"]
-            self.assertIn(patch_zip.name, lin_patch)
-            self.assertIn("uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.htp", lin_patch)
-            self.assertIn("patches/from-cw-v0.1.0-to-v0.2.0.htp", lin_patch)
-            self.assertIn(json_file.name, lin_patch)
-            self.assertIn("apps/fm.app", lin_patch)
-            self.assertFalse(any(m.endswith(".ufw") for m in lin_patch))
+            self.assertEqual(
+                patch_manifest["linux-x64-bf-uv-5r-mini-v0.1.0-patches.zip"],
+                [patch_zip.name, "open-ht-tool", "GUI_open-ht-tool", "QUICKSTART.txt"],
+            )
 
             # Verify macOS .app.zip repackaging as GUI_open-ht-tool.app omits raw GUI binary
             (tool_dir / "open-ht-tool-gui-darwin-arm64").write_bytes(b"MACRAWGUI")
@@ -227,18 +210,21 @@ class BundleReleaseTests(unittest.TestCase):
             )
             self.assertNotIn("GUI_open-ht-tool", mac_manifest["mac-m1-bf-uv-5r-mini-v0.1.0.zip"])
 
-            # Verify exec bits and QUICKSTART contents in both full and patch zips
+            # Verify inner .zip is preserved byte-for-byte, exec bits are set, and QUICKSTART references .zip
             with zipfile.ZipFile(dist / "linux-x64-bf-uv-5r-mini-v0.1.0.zip", "r") as zf:
                 self.assertEqual((zf.getinfo("open-ht-tool").external_attr >> 16) & 0o777, 0o755)
                 self.assertEqual((zf.getinfo("GUI_open-ht-tool").external_attr >> 16) & 0o777, 0o755)
-                self.assertEqual((zf.getinfo(fw_name).external_attr >> 16) & 0o777, 0o644)
+                self.assertEqual((zf.getinfo(fw_zip.name).external_attr >> 16) & 0o777, 0o644)
+                self.assertEqual(zf.read(fw_zip.name), fw_zip.read_bytes())
                 qs = zf.read("QUICKSTART.txt").decode("utf-8")
+                self.assertIn(f"Do NOT unzip {fw_zip.name}", qs)
                 self.assertIn("PTT-A (top PTT) + =", qs)
                 self.assertIn("UPDATE...", qs)
-                self.assertIn("Full Install", qs)
-                self.assertIn(f"./open-ht-tool flash {fw_name}", qs)
+                self.assertIn(f"./open-ht-tool flash {fw_zip.name}", qs)
+                self.assertIn(f"./open-ht-tool install-all {fw_zip.name}", qs)
 
             with zipfile.ZipFile(patch_dist / "linux-x64-bf-uv-5r-mini-v0.1.0-patches.zip", "r") as zf:
+                self.assertEqual(zf.read(patch_zip.name), patch_zip.read_bytes())
                 pqs = zf.read("QUICKSTART.txt").decode("utf-8")
                 self.assertIn("Patch Install Package v0.1.0-patches", pqs)
                 self.assertIn(f"patch-flash {patch_zip.name}", pqs)
@@ -249,24 +235,26 @@ class BundleReleaseTests(unittest.TestCase):
             root = Path(tmp)
             full_zip = root / "uv5r-mini-full.zip"
             with zipfile.ZipFile(full_zip, "w") as zf:
+                zf.writestr("release.json", "{}")
                 zf.writestr("uv5r-mini.ufw", b"UFW")
                 zf.writestr("logo/boot.png", b"PNG")
                 zf.writestr("apps/apps.toml", '[slots]\n0 = "cw.app"\n')
                 zf.writestr("apps/cw.app", b"CW")
 
             with self.assertRaisesRegex(ValueError, "Copyright guard"):
-                br.extract_and_validate_fw_zip(full_zip, root / "bad_out", patches_only=True)
+                br.validate_fw_zip(full_zip, root / "bad_out", patches_only=True)
 
     def test_missing_app_in_fw_zip_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fw_zip = root / "bad.zip"
             with zipfile.ZipFile(fw_zip, "w") as zf:
+                zf.writestr("release.json", "{}")
                 zf.writestr("uv5r-mini.ufw", b"UFWDATA")
                 zf.writestr("logo/boot.png", b"PNGDATA")
                 zf.writestr("apps/apps.toml", '[slots]\n0 = "cw.app"\n')
             with self.assertRaises(FileNotFoundError):
-                br.extract_and_validate_fw_zip(fw_zip, root / "out")
+                br.validate_fw_zip(fw_zip, root / "out")
 
     def test_build_gh_release_cmd_latest_flags(self) -> None:
         notes = Path("/tmp/notes.md")
@@ -295,6 +283,7 @@ class BundleReleaseTests(unittest.TestCase):
             root = Path(tmp)
             fw_zip = root / "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.zip"
             with zipfile.ZipFile(fw_zip, "w") as zf:
+                zf.writestr("release.json", "{}")
                 zf.writestr("uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.ufw", b"UFW")
                 zf.writestr("logo/boot.png", b"PNG")
                 zf.writestr("apps/apps.toml", '[slots]\n0 = "cw.app"\n')
@@ -304,6 +293,7 @@ class BundleReleaseTests(unittest.TestCase):
             patches_dir.mkdir()
             patch_zip = patches_dir / "uv5r-mini-nrfb-v0.05-open-ht-v0.2.0-patch.zip"
             with zipfile.ZipFile(patch_zip, "w") as zf:
+                zf.writestr("release.json", "{}")
                 zf.writestr("uv5r-mini-nrfb-v0.05-open-ht-v0.2.0.htp", b"HTP1")
                 zf.writestr("logo/boot.png", b"PNG")
                 zf.writestr("apps/apps.toml", '[slots]\n0 = "cw.app"\n')
@@ -364,9 +354,9 @@ class BundleReleaseTests(unittest.TestCase):
             "PTT-A (top PTT) + `=`",
             "UPDATE...",
             "Full Install",
-            "Manage Channels",
+            "do **not** unzip it",
+            "open-ht-tool flash uv5r-mini-nrfb-v0.05-open-ht-<version>.zip",
             "windows-bf-uv-5r-mini-v0.1.0.zip",
-            "mac-m1-bf-uv-5r-mini-v0.1.0.zip",
         ):
             self.assertIn(expected, notes)
 
@@ -382,7 +372,7 @@ class BundleReleaseTests(unittest.TestCase):
         for expected in (
             "patch** release `v0.1.0-patches`",
             "Click Patch",
-            "patch-flash",
+            "patch-flash uv5r-mini-nrfb-v0.05-open-ht-<version>-patch.zip",
             "BF_UV5RMINI_TAG=v0.1.0-patches",
             "windows-bf-uv-5r-mini-v0.1.0-patches.zip",
         ):

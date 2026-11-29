@@ -89,7 +89,7 @@ echo.
 echo Next steps:
 echo   1. Plug the radio in and put it in UPDATE... mode (hold PTT-A + = while turning Power ON).
 echo   2. Open the GUI app: "!TARGET_DIR!\GUI_open-ht-tool.exe"
-echo   3. Select Baofeng UV-5R Mini, verify your USB port, and click Full Install (use Manage Channels to program channels).
+echo   3. Select Baofeng UV-5R Mini, click Full Install (or Patch for -patches releases), and pick the bundled uv5r-mini-*.zip (do not unzip it).
 echo   See "!TARGET_DIR!\QUICKSTART.txt" for full flashing instructions.
 echo.
 pause

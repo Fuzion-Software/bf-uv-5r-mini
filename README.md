@@ -21,7 +21,7 @@ and produces **two GitHub releases** per version (e.g. `v0.0.1` and `v0.0.1-patc
    - `linux-x64-bf-uv-5r-mini-<version>-patches.zip` — Linux x64
    - `linux-arm64-bf-uv-5r-mini-<version>-patches.zip` — Linux ARM64
 
-Inside every full zip, the tools are named `open-ht-tool` and `GUI_open-ht-tool` (`.app` on macOS, `.exe` on Windows, where available) alongside `uv5r-mini-nrfb-v0.05-open-ht-*.ufw`, `apps/`, `logo/boot.png`, and `QUICKSTART.txt`. Inside every `-patches` zip, the `.ufw` is replaced by `*-patch.zip`, `*.htp` (+ optional incremental `patches/from-*.htp` and `*.patch.json`), `apps/`, `logo/boot.png`, and a patch-specific `QUICKSTART.txt`.
+Inside every `<version>` zip, the tools are named `open-ht-tool` and `GUI_open-ht-tool` (`.app` on macOS, `.exe` on Windows, where available) alongside the **single, fully packaged** `uv5r-mini-nrfb-v0.05-open-ht-<fw_tag>.zip` (`.ufw` + all 10 apps + boot logo) and `QUICKSTART.txt`. Inside every `<version>-patches` zip, the firmware package is the single, fully packaged `uv5r-mini-nrfb-v0.05-open-ht-<fw_tag>-patch.zip` (`.htp` + optional incremental `.htp`s + all 10 apps + boot logo) with a patch-specific `QUICKSTART.txt`. Users just select that single `.zip` in `open-ht-tool` and it flashes everything automatically.
 
 ## Flashing Instructions
 
@@ -70,7 +70,7 @@ Download and extract the zip for your computer from the [Releases](https://githu
 
 ### 2. Navigate to the Folder
 
-Open the folder where the release was installed or extracted (containing `uv5r-mini-nrfb-v0.05-open-ht-*.ufw`, `patches/`, `apps/`, `logo/boot.png`, `QUICKSTART.txt`, and the flashing tools).
+Open the folder where the release was installed or extracted (containing the single packaged `uv5r-mini-nrfb-v0.05-open-ht-*.zip` — do **not** unzip it — plus `QUICKSTART.txt` and the flashing tools).
 
 ### 3. Plug the Radio In
 
@@ -87,22 +87,20 @@ Launch the GUI app from the release folder:
 - **Windows:** `GUI_open-ht-tool.exe` *(if Windows SmartScreen prompts, click **More info** -> **Run anyway**)*
 - **Linux:** `GUI_open-ht-tool`
 
-The app automatically detects the `.ufw` firmware image, `apps/`, and `logo/boot.png` next to it.
-
 ### 6. Verify or Select the Radio / USB Port
 
 Select **Baofeng UV-5R Mini** and verify the USB port (click **Detect Radio** if needed).
 
 If the radio still cannot be detected, double-check that the K1 cable is firmly seated, the USB port/driver is recognized by your computer, and the radio display shows `UPDATE...`.
 
-### 7. Click Full Install (or Patch)
+### 7. Select the Bundled `.zip` and Run
 
-- Click **Full Install** to flash the firmware, install all 10 overlay apps (CW, FM Radio, Channels, QT Scan, Search, Settings, Spectrum, BKG KO, Messages, Satellite), and update the boot logo.
-- Alternatively, click **Patch** and select `patches/*-patch.zip` to read your radio's current flash, patch in RAM, and flash without needing a full `.ufw`.
+- **Full release (`<version>`):** Click **Full Install** (or **1. Flash Firmware**) and select `uv5r-mini-nrfb-v0.05-open-ht-*.zip` — it flashes the firmware, waits for reboot, installs all 10 overlay apps (CW, FM Radio, Channels, QT Scan, Search, Settings, Spectrum, BKG KO, Messages, Satellite), and updates the boot logo automatically.
+- **Patches release (`<version>-patches`):** Click **Patch** and select `uv5r-mini-nrfb-v0.05-open-ht-*-patch.zip` — it reads your radio's current flash, patches in RAM, flashes, and auto-installs all 10 overlay apps + boot logo.
 
 ### 8. Individual Steps (Optional)
 
-Each step can also be done individually (**1. Flash Firmware**, **2. Install All Apps**, or **3. Update Boot Logo**) if you prefer to run them separately.
+You can also select the same `.zip` directly in **2. Install All Apps** or **3. Update Boot Logo** at any time in normal standby mode.
 
 ### 9. Manage Channels
 
@@ -113,14 +111,14 @@ Use **Manage Channels** to program channels in the radio. It is designed to work
 If you prefer the command line instead of the GUI:
 
 ```sh
-# 1. UPDATE... mode (hold PTT-A + = while powering ON):
-./open-ht-tool flash uv5r-mini-nrfb-v0.05-open-ht-<version>.ufw
+# Full release (UPDATE... mode: hold PTT-A + = while powering ON) — flashes firmware + installs all 10 apps + logo:
+./open-ht-tool flash uv5r-mini-nrfb-v0.05-open-ht-<version>.zip
 
-# 2. Reboot normally to the standby screen, then install all 10 overlay apps + boot logo:
-./open-ht-tool install-all --radio uv-5r-mini --apps-dir apps
+# Patches release (UPDATE... mode) — dumps/caches, patches, flashes + installs all 10 apps + logo:
+./open-ht-tool patch-flash uv5r-mini-nrfb-v0.05-open-ht-<version>-patch.zip
 
-# Or patch-flash directly from the radio's current flash (UPDATE... mode):
-./open-ht-tool patch-flash patches/uv5r-mini-nrfb-v0.05-open-ht-<version>-patch.zip
+# Optional — re-install apps + boot logo only in normal standby mode:
+./open-ht-tool install-all uv5r-mini-nrfb-v0.05-open-ht-<version>.zip
 ```
 *(On Windows, run `open-ht-tool.exe` instead.)*
 
