@@ -1,0 +1,80 @@
+version: '3'
+
+vars:
+  PYTHON: '{{.PYTHON | default "python3"}}'
+  TAG: '{{.TAG | default ""}}'
+  VERSION: '{{.VERSION | default ""}}'
+  TARGET_VERSION: '{{.VERSION | default (.TAG | default (.BUMP | default "micro"))}}'
+  FW_TAG: '{{.FW_TAG | default "latest"}}'
+  FW_PATCH_TAG: '{{.FW_PATCH_TAG | default ""}}'
+  TOOL_TAG: '{{.TOOL_TAG | default "latest"}}'
+  LOCAL_FW_ZIP: '{{.LOCAL_FW_ZIP | default ""}}'
+  LOCAL_PATCH_ZIP: '{{.LOCAL_PATCH_ZIP | default ""}}'
+  LOCAL_TOOL_DIR: '{{.LOCAL_TOOL_DIR | default "../../open-ht-tool/dist"}}'
+  RELEASE_FLAGS: '{{.RELEASE_FLAGS | default ""}}'
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - command -v task >/dev/null 2>&1 && task --list || go-task --list
+
+  test:
+    desc: Run unit tests for bundle packaging and checksum verification
+    cmds:
+      - '{{.PYTHON}} -m unittest discover -s tests -v'
+
+  bundle:
+    desc: Download upstream releases and build both full (dist/) and patch (dist/patches/) per-platform zips locally
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}} --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} --bundle-only {{.RELEASE_FLAGS}}'
+
+  bundle:local:
+    desc: Build both full and patch per-platform zips locally using sibling firmware/tool builds (LOCAL_FW_ZIP, LOCAL_PATCH_ZIP, LOCAL_TOOL_DIR)
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}}{{if .LOCAL_FW_ZIP}} --local-fw-zip "{{.LOCAL_FW_ZIP}}"{{end}}{{if .LOCAL_PATCH_ZIP}} --local-patch-zip "{{.LOCAL_PATCH_ZIP}}"{{end}} --local-tool-dir "{{.LOCAL_TOOL_DIR}}" --bundle-only {{.RELEASE_FLAGS}}'
+
+  release:
+    desc: "Publish dual GitHub releases: <tag> (full .ufw zips, Latest) and <tag>-patches (patch zips, --latest=false); pass VERSION/TAG=vX.Y.Z or BUMP=micro|minor|major"
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}} --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} {{.RELEASE_FLAGS}}'
+
+  release:micro:
+    desc: Bump micro (patch) version and publish both <tag> and <tag>-patches GitHub releases
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py micro --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} {{.RELEASE_FLAGS}}'
+
+  release:minor:
+    desc: Bump minor version and publish both <tag> and <tag>-patches GitHub releases
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py minor --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} {{.RELEASE_FLAGS}}'
+
+  release:major:
+    desc: Bump major version and publish both <tag> and <tag>-patches GitHub releases
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py major --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} {{.RELEASE_FLAGS}}'
+
+  release:draft:
+    desc: Create draft dual GitHub releases (<tag> and <tag>-patches)
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}} --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} --draft {{.RELEASE_FLAGS}}'
+
+  release:patches:
+    desc: Publish only the <tag>-patches GitHub release (copyright-clean patch zips; omits full .ufw)
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}} --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} --patches-only {{.RELEASE_FLAGS}}'
+
+  release:full-only:
+    desc: Publish only the <tag> full GitHub release (full .ufw zips; omits <tag>-patches)
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}} --fw-tag {{.FW_TAG}} --tool-tag {{.TOOL_TAG}} --full-only {{.RELEASE_FLAGS}}'
+
+  release:dry-run:
+    desc: Preview resolved upstream tags and planned dual release bundles (<tag> + <tag>-patches) without publishing
+    cmds:
+      - '{{.PYTHON}} scripts/bundle_release.py {{.TARGET_VERSION}} --fw-tag {{.FW_TAG}}{{if .FW_PATCH_TAG}} --fw-patch-tag {{.FW_PATCH_TAG}}{{end}} --tool-tag {{.TOOL_TAG}} --dry-run {{.RELEASE_FLAGS}}'
+
+  clean:
+    desc: Remove generated dist/ bundles
+    cmds:
+      - rm -rf dist

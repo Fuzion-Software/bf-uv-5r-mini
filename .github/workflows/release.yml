@@ -1,0 +1,68 @@
+name: Release Bundled UV-5R Mini Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (vX.Y.Z) or bump level (micro, minor, major)"
+        required: true
+        default: "micro"
+        type: string
+      fw_tag:
+        description: "Fuzion-Software/bf-uv-5r-mini-firmware-open release tag or 'latest'"
+        required: true
+        default: "latest"
+        type: string
+      tool_tag:
+        description: "Fuzion-Software/open-ht-tool release tag or 'latest'"
+        required: true
+        default: "latest"
+        type: string
+      patches_only:
+        description: "Publish only <version>-patches (omit full .ufw release; default publishes both)"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create GitHub releases as drafts"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Download upstream releases and publish dual bundles (<tag> + <tag>-patches)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TOKEN: ${{ secrets.UPSTREAM_TOKEN || github.token }}
+        run: |
+          args=(
+            "${{ inputs.version }}"
+            --fw-tag "${{ inputs.fw_tag }}"
+            --tool-tag "${{ inputs.tool_tag }}"
+          )
+          if [ "${{ inputs.patches_only }}" = "true" ]; then
+            args+=(--patches-only)
+          fi
+          if [ "${{ inputs.draft }}" = "true" ]; then
+            args+=(--draft)
+          fi
+          python3 scripts/bundle_release.py "${args[@]}"
